@@ -4,22 +4,12 @@ import Security
 public struct KeychainStore {
     public static let service = "MacSSH"
 
-    /// Passwords stay on this device and require an unlocked session.
-    /// Without `synchronizable: false` the item could follow the user's
-    /// iCloud Keychain to other machines; without the accessibility hint
-    /// the system default may be broader than intended.
-    private static var protectionAttributes: [String: Any] {
-        [
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecAttrSynchronizable as String: false
-        ]
-    }
-
     public static func loadPassword(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -40,14 +30,17 @@ public struct KeychainStore {
             kSecAttrSynchronizable as String: false
         ]
 
-        let attributes: [String: Any] = protectionAttributes.merging([
-            kSecValueData as String: data
-        ]) { _, new in new }
+        // SecItemUpdate rejects kSecAttrSynchronizable in attributesToUpdate;
+        // keep it in `query` (and `newItem` for SecItemAdd) only.
+        let updateAttributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
 
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let status = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
         if status == errSecItemNotFound {
             var newItem = query
-            newItem.merge(attributes) { _, new in new }
+            newItem.merge(updateAttributes) { _, new in new }
             return SecItemAdd(newItem as CFDictionary, nil) == errSecSuccess
         }
         return status == errSecSuccess
