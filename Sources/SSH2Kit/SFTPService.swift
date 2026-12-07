@@ -38,11 +38,33 @@ public actor SFTPService {
         return !name.contains("/") && !name.contains("\\") && !name.contains("\0")
     }
 
-    public func realPath(_ path: String = ".") async throws -> String {
-        try await session.withRawSession { sessionPtr in
-            guard let sftp = libssh2_sftp_init(sessionPtr) else { throw SFTPError.initFailed }
-            defer { libssh2_sftp_shutdown(sftp) }
+    internal static func joinChildPath(directory: String, entryName: String) -> String {
+        if directory.isEmpty {
+            return entryName
+        }
+        return directory.hasSuffix("/") ? directory + entryName : directory + "/" + entryName
+    }
 
+    internal static func openRegularFileForUpload(at url: URL) throws -> (handle: FileHandle, mode: Int) {
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw SFTPError.localIOFailed
+        }
+        var st = stat()
+        guard Darwin.fstat(handle.fileDescriptor, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG
+        else {
+            try? handle.close()
+            throw SFTPError.localIOFailed
+        }
+        return (handle, Int(st.st_mode & 0o777))
+    }
+
+    public func realPath(_ path: String = ".") async throws -> String {
+        try await session.withSFTPSession { _, sftp, isCancelled in
+            if isCancelled() { throw CancellationError() }
             var targetBuffer = [CChar](repeating: 0, count: 4096)
             let rc = targetBuffer.withUnsafeMutableBufferPointer { buf in
                 libssh2_sftp_symlink_ex(
@@ -64,10 +86,8 @@ public actor SFTPService {
     }
 
     public func list(path: String) async throws -> [SFTPItem] {
-        return try await session.withRawSession { sessionPtr in
-            guard let sftp = libssh2_sftp_init(sessionPtr) else { throw SFTPError.initFailed }
-            defer { libssh2_sftp_shutdown(sftp) }
-
+        return try await session.withSFTPSession { _, sftp, isCancelled in
+            if isCancelled() { throw CancellationError() }
             guard let dir = libssh2_sftp_open_ex(
                 sftp,
                 path,
@@ -80,11 +100,11 @@ public actor SFTPService {
 
             var items: [SFTPItem] = []
             var nameBuffer = [Int8](repeating: 0, count: 1024)
-            var longBuffer = [Int8](repeating: 0, count: 2048)
             var attrs = LIBSSH2_SFTP_ATTRIBUTES()
 
             while true {
-                let rc = libssh2_sftp_readdir_ex(dir, &nameBuffer, nameBuffer.count, &longBuffer, longBuffer.count, &attrs)
+                if isCancelled() { throw CancellationError() }
+                let rc = libssh2_sftp_readdir_ex(dir, &nameBuffer, nameBuffer.count, nil, 0, &attrs)
                 if rc > 0 {
                     let count = min(Int(rc), nameBuffer.count)
                     let rawBytes = nameBuffer.prefix(count).map { UInt8(bitPattern: $0) }
@@ -92,18 +112,35 @@ public actor SFTPService {
                     let name = String(decoding: rawBytes, as: UTF8.self)
                     guard Self.isSafeEntryName(name) else { continue }
 
-                    let isDir: Bool
+                    let fullPath = Self.joinChildPath(directory: path, entryName: name)
                     let attrPermissions = UInt(LIBSSH2_SFTP_ATTR_PERMISSIONS)
                     let permMask = UInt(LIBSSH2_SFTP_S_IFMT)
                     let permDir = UInt(LIBSSH2_SFTP_S_IFDIR)
+                    let permLink = UInt(LIBSSH2_SFTP_S_IFLNK)
+                    var resolvedAttrs = attrs
+                    var isDir = false
                     if (attrs.flags & attrPermissions) != 0 {
-                        isDir = (attrs.permissions & permMask) == permDir
-                    } else {
-                        isDir = false
+                        let fileType = attrs.permissions & permMask
+                        if fileType == permDir {
+                            isDir = true
+                        } else if fileType == permLink {
+                            var targetAttrs = LIBSSH2_SFTP_ATTRIBUTES()
+                            if libssh2_sftp_stat_ex(
+                                sftp,
+                                fullPath,
+                                UInt32(fullPath.utf8.count),
+                                Int32(LIBSSH2_SFTP_STAT),
+                                &targetAttrs
+                            ) == 0 {
+                                if (targetAttrs.flags & attrPermissions) != 0 {
+                                    isDir = (targetAttrs.permissions & permMask) == permDir
+                                }
+                                resolvedAttrs = targetAttrs
+                            }
+                        }
                     }
                     let attrSize = UInt(LIBSSH2_SFTP_ATTR_SIZE)
-                    let size: UInt64? = (attrs.flags & attrSize) != 0 ? attrs.filesize : nil
-                    let fullPath = path.hasSuffix("/") ? path + name : path + "/" + name
+                    let size: UInt64? = (resolvedAttrs.flags & attrSize) != 0 ? resolvedAttrs.filesize : nil
                     items.append(SFTPItem(name: name, path: fullPath, isDirectory: isDir, size: size))
                     continue
                 }
@@ -124,10 +161,8 @@ public actor SFTPService {
         let destURL = localURL.standardizedFileURL
         let destDir = destURL.deletingLastPathComponent()
 
-        try await session.withRawSession { sessionPtr in
-            guard let sftp = libssh2_sftp_init(sessionPtr) else { throw SFTPError.initFailed }
-            defer { libssh2_sftp_shutdown(sftp) }
-
+        try await session.withSFTPSession { _, sftp, isCancelled in
+            if isCancelled() { throw CancellationError() }
             guard let handle = libssh2_sftp_open_ex(
                 sftp,
                 remotePath,
@@ -160,6 +195,7 @@ public actor SFTPService {
 
             var buffer = [UInt8](repeating: 0, count: Self.ioBufferSize)
             while true {
+                if isCancelled() { throw CancellationError() }
                 let rc = buffer.withUnsafeMutableBytes { rawBuffer in
                     libssh2_sftp_read(handle, rawBuffer.bindMemory(to: Int8.self).baseAddress, rawBuffer.count)
                 }
@@ -189,61 +225,63 @@ public actor SFTPService {
         }
     }
 
-    public func upload(localURL: URL, remotePath: String) async throws {
+    public func upload(localURL: URL, remotePath: String, overwrite: Bool = true) async throws {
         let srcURL = localURL.standardizedFileURL
+        // Validate the local file is a regular file BEFORE opening/truncating the remote target.
+        let (fileHandle, remoteMode) = try Self.openRegularFileForUpload(at: srcURL)
+        let sendableFD = SendableFileHandle(fileHandle)
 
-        try await session.withRawSession { sessionPtr in
-            let fileHandle: FileHandle
-            do {
-                fileHandle = try FileHandle(forReadingFrom: srcURL)
-            } catch {
-                throw SFTPError.localIOFailed
-            }
-            defer { try? fileHandle.close() }
+        do {
+            try await session.withSFTPSession { _, sftp, isCancelled in
+                if isCancelled() { throw CancellationError() }
 
-            var st = stat()
-            let remoteMode: Int
-            if Darwin.fstat(fileHandle.fileDescriptor, &st) == 0 {
-                remoteMode = Int(st.st_mode & 0o777)
-            } else {
-                remoteMode = 0o600
-            }
-
-            guard let sftp = libssh2_sftp_init(sessionPtr) else { throw SFTPError.initFailed }
-            defer { libssh2_sftp_shutdown(sftp) }
-
-            let flags = UInt(LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC)
-            guard let handle = libssh2_sftp_open_ex(
-                sftp,
-                remotePath,
-                UInt32(remotePath.utf8.count),
-                flags,
-                remoteMode,
-                Int32(LIBSSH2_SFTP_OPENFILE)
-            ) else {
-                throw SFTPError.openFileFailed
-            }
-            defer { libssh2_sftp_close_handle(handle) }
-
-            while true {
-                let chunk: Data?
-                do {
-                    chunk = try fileHandle.read(upToCount: Self.ioBufferSize)
-                } catch {
-                    throw SFTPError.localIOFailed
+                let modeFlag = overwrite ? UInt(LIBSSH2_FXF_TRUNC) : UInt(LIBSSH2_FXF_EXCL)
+                let flags = UInt(LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT) | modeFlag
+                guard let handle = libssh2_sftp_open_ex(
+                    sftp,
+                    remotePath,
+                    UInt32(remotePath.utf8.count),
+                    flags,
+                    remoteMode,
+                    Int32(LIBSSH2_SFTP_OPENFILE)
+                ) else {
+                    throw SFTPError.openFileFailed
                 }
-                guard let data = chunk, !data.isEmpty else { break }
+                defer { libssh2_sftp_close_handle(handle) }
 
-                var offset = 0
-                while offset < data.count {
-                    let rc = data.withUnsafeBytes { buffer -> Int in
-                        guard let base = buffer.bindMemory(to: Int8.self).baseAddress else { return -1 }
-                        return libssh2_sftp_write(handle, base.advanced(by: offset), data.count - offset)
+                while true {
+                    if isCancelled() { throw CancellationError() }
+                    let chunk: Data?
+                    do {
+                        chunk = try sendableFD.handle.read(upToCount: Self.ioBufferSize)
+                    } catch {
+                        throw SFTPError.localIOFailed
                     }
-                    if rc <= 0 { throw SFTPError.writeFailed }
-                    offset += rc
+                    guard let data = chunk, !data.isEmpty else { break }
+
+                    var offset = 0
+                    while offset < data.count {
+                        if isCancelled() { throw CancellationError() }
+                        let rc = data.withUnsafeBytes { buffer -> Int in
+                            guard let base = buffer.bindMemory(to: Int8.self).baseAddress else { return -1 }
+                            return libssh2_sftp_write(handle, base.advanced(by: offset), data.count - offset)
+                        }
+                        if rc <= 0 { throw SFTPError.writeFailed }
+                        offset += rc
+                    }
                 }
             }
+            try? fileHandle.close()
+        } catch {
+            try? fileHandle.close()
+            throw error
         }
+    }
+}
+
+private struct SendableFileHandle: @unchecked Sendable {
+    let handle: FileHandle
+    init(_ handle: FileHandle) {
+        self.handle = handle
     }
 }

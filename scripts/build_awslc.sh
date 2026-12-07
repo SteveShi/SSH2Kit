@@ -37,9 +37,12 @@ git -C "$SRC" submodule update --init --recursive || true
 echo "Configuring AWS-LC with CMake..."
 cmake -S "$SRC" -B "$BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DCMAKE_INSTALL_PREFIX="$INSTALL" \
   -DCMAKE_INSTALL_LIBDIR=lib \
-  -DBUILD_SHARED_LIBS=OFF
+  -DBUILD_SHARED_LIBS=OFF \
+  -DBUILD_TESTING=OFF \
+  -DBUILD_TOOL=OFF
 
 echo "Building AWS-LC..."
 cmake --build "$BUILD" -j"$(sysctl -n hw.ncpu)"

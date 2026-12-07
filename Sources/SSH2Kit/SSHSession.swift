@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CryptoKit
+import os
 import libssh2
 
 public enum HostKeyStatus: Sendable {
@@ -171,7 +172,6 @@ public actor SSHSession {
         case disconnected
         case connecting
         case connected
-        case failed(String)
     }
 
     public private(set) var state: State = .disconnected
@@ -183,6 +183,9 @@ public actor SSHSession {
         outputContinuation?.finish()
         if let channel {
             libssh2_channel_free(channel.pointer)
+        }
+        if let cachedSFTP {
+            libssh2_sftp_shutdown(cachedSFTP.pointer)
         }
         if let session {
             libssh2_session_free(session.pointer)
@@ -198,6 +201,7 @@ public actor SSHSession {
 
     private var session: SendableOpaquePointer?
     private var channel: SendableOpaquePointer?
+    private var cachedSFTP: SendableOpaquePointer?
     private var socketFD: Int32 = -1
     private var hasLibsshInitRef: Bool = false
 
@@ -208,6 +212,7 @@ public actor SSHSession {
     /// Dedicated per-session serial queue for blocking socket / libssh2 C I/O
     /// so Swift's cooperative thread pool is never blocked.
     private let ioQueue = DispatchQueue(label: "com.steveshi.ssh2kit.io.\(UUID().uuidString)")
+    private let pollQueue = DispatchQueue(label: "com.steveshi.ssh2kit.poll.\(UUID().uuidString)")
 
     /// Actor-level FIFO gate ensuring strict mutual exclusion over `LIBSSH2_SESSION*`
     /// across `await` suspension points (preventing actor reentrancy races).
@@ -324,20 +329,74 @@ public actor SSHSession {
         SSHSession.libsshExit()
     }
 
-    /// Internal escape hatch for in-package wrappers (`SFTPService`).
-    /// Runs `body` on `ioQueue` under the session's serial lock in blocking mode
-    /// and restores non-blocking mode afterwards.
-    func withRawSession<T: Sendable>(_ body: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
-        try await withSessionLock {
-            guard let rawSession = self.session else { throw SSHError.notConnected }
-            try checkCancelled()
-            let flag = self.cancelFlag
-            let fd = self.socketFD
-            flag.setSocketFD(fd)
-            return try await runBlockingIO {
-                libssh2_session_set_blocking(rawSession.pointer, 1)
-                defer { libssh2_session_set_blocking(rawSession.pointer, 0) }
-                return try body(rawSession.pointer)
+    /// Runs `body` on `ioQueue` under the session's serial lock with a cached
+    /// `LIBSSH2_SFTP*` subsystem handle and per-operation Task cancellation.
+    /// Does NOT shut down the underlying SSH socket when only the Swift Task cancels.
+    func withSFTPSession<T: Sendable>(
+        _ body: @escaping @Sendable (OpaquePointer, OpaquePointer, @escaping @Sendable () -> Bool) throws -> T
+    ) async throws -> T {
+        let taskCancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withSessionLock {
+                guard let rawSession = self.session else { throw SSHError.notConnected }
+                try checkCancelled()
+                if taskCancelled.withLock({ $0 }) || Task.isCancelled {
+                    throw CancellationError()
+                }
+                let flag = self.cancelFlag
+                let fd = self.socketFD
+                let existingSFTP = self.cachedSFTP
+                // Transfer ownership out before runBlockingIO so a throwing body
+                // calling libssh2_sftp_shutdown(sftpPtr) never leaves a dangling pointer.
+                self.cachedSFTP = nil
+                flag.setSocketFD(fd)
+
+                let (result, activeSFTP, shouldInvalidate) = try await runBlockingIO {
+                    let sess = rawSession.pointer
+                    libssh2_session_set_blocking(sess, 1)
+                    libssh2_session_set_timeout(sess, 30_000)
+                    defer {
+                        libssh2_session_set_timeout(sess, 0)
+                        libssh2_session_set_blocking(sess, 0)
+                    }
+
+                    let sftpPtr: OpaquePointer
+                    if let existingSFTP {
+                        sftpPtr = existingSFTP.pointer
+                    } else {
+                        guard let created = libssh2_sftp_init(sess) else {
+                            throw SFTPService.SFTPError.initFailed
+                        }
+                        sftpPtr = created
+                    }
+
+                    let isOpCancelled: @Sendable () -> Bool = {
+                        flag.isCancelled || taskCancelled.withLock { $0 }
+                    }
+
+                    do {
+                        let value = try body(sess, sftpPtr, isOpCancelled)
+                        return (value, SendableOpaquePointer(sftpPtr), false)
+                    } catch {
+                        // Shut down SFTP subsystem on error so stale handle state cannot linger.
+                        libssh2_sftp_shutdown(sftpPtr)
+                        throw error
+                    }
+                }
+                self.cachedSFTP = shouldInvalidate ? nil : activeSFTP
+                return result
+            }
+        } onCancel: {
+            taskCancelled.withLock { $0 = true }
+        }
+    }
+
+    func invalidateCachedSFTP() async {
+        await withSessionLock {
+            guard let sftp = self.cachedSFTP else { return }
+            self.cachedSFTP = nil
+            await runBlockingIONonThrowing {
+                libssh2_sftp_shutdown(sftp.pointer)
             }
         }
     }
@@ -390,7 +449,9 @@ public actor SSHSession {
                     let sendCB = unsafeBitCast(sshkitSendCallback, to: (@convention(c) () -> Void).self)
                     libssh2_session_callback_set2(s, Int32(LIBSSH2_CALLBACK_RECV), recvCB)
                     libssh2_session_callback_set2(s, Int32(LIBSSH2_CALLBACK_SEND), sendCB)
+                    SSHSession.configureModernAlgorithms(session: s)
                     libssh2_session_set_blocking(s, 1)
+                    libssh2_session_set_timeout(s, 15_000)
                     return SendableOpaquePointer(s)
                 }
                 self.session = rawSession
@@ -401,8 +462,9 @@ public actor SSHSession {
                         if flag.isCancelled { throw SSHError.cancelled }
                         throw SSHError.handshakeFailed(handshake)
                     }
-                    // Clear handshake socket timeouts so subsequent host-key prompts,
-                    // SFTP transfers, or long-running commands don't hit a stale 15s SO_RCVTIMEO.
+                    // Clear handshake socket/session timeouts so subsequent host-key prompts,
+                    // SFTP transfers, or long-running commands don't hit a stale 15s limit.
+                    libssh2_session_set_timeout(rawSession.pointer, 0)
                     SSHSession.clearSocketTimeouts(fd: fd)
                     return try KnownHostsStore.check(session: rawSession.pointer, host: host, port: port)
                 }
@@ -454,14 +516,8 @@ public actor SSHSession {
         openShell: Bool = true,
         allowAgentFallback: Bool = false
     ) async throws -> AsyncStream<Data> {
-        let replace: Bool
-        if case .mismatch = pendingHostStatus {
-            replace = true
-        } else {
-            replace = false
-        }
-        return try await acceptHostKeyAndConnect(
-            replace: replace,
+        try await acceptHostKeyAndConnectLocked(
+            replaceOverride: nil,
             auth: auth,
             cols: cols,
             rows: rows,
@@ -478,6 +534,24 @@ public actor SSHSession {
         openShell: Bool = true,
         allowAgentFallback: Bool = false
     ) async throws -> AsyncStream<Data> {
+        try await acceptHostKeyAndConnectLocked(
+            replaceOverride: replace,
+            auth: auth,
+            cols: cols,
+            rows: rows,
+            openShell: openShell,
+            allowAgentFallback: allowAgentFallback
+        )
+    }
+
+    private func acceptHostKeyAndConnectLocked(
+        replaceOverride: Bool?,
+        auth: SSHAuth,
+        cols: Int,
+        rows: Int,
+        openShell: Bool,
+        allowAgentFallback: Bool
+    ) async throws -> AsyncStream<Data> {
         try await withSessionLock {
             guard let rawSession = self.session,
                   let host = pendingHost,
@@ -486,6 +560,15 @@ public actor SSHSession {
                   let keyType = pendingHostKeyType
             else {
                 throw SSHError.hostKeyUnavailable
+            }
+
+            let replace: Bool
+            if let replaceOverride {
+                replace = replaceOverride
+            } else if case .mismatch = pendingHostStatus {
+                replace = true
+            } else {
+                replace = false
             }
 
             // Re-arm cancellation tracking for the upcoming auth/channel I/O.
@@ -538,6 +621,7 @@ public actor SSHSession {
                 }
             }
             if sent == Int(LIBSSH2_ERROR_EAGAIN) {
+                try checkCancelled()
                 // Yield outside the session lock so readLoop/disconnect/monitoring can progress.
                 try await Task.sleep(nanoseconds: 5_000_000)
                 continue
@@ -602,18 +686,27 @@ public actor SSHSession {
         outputContinuation = nil
 
         let rawChannel = self.channel
+        let rawSFTP = self.cachedSFTP
         let rawSession = self.session
         let fd = self.socketFD
         let flag = self.cancelFlag
         let keptContext = self.callbackContext
 
         self.channel = nil
+        self.cachedSFTP = nil
         self.session = nil
         self.socketFD = -1
 
-        if rawChannel != nil || rawSession != nil || fd != -1 {
+        if rawChannel != nil || rawSFTP != nil || rawSession != nil || fd != -1 {
             await runBlockingIONonThrowing {
                 _ = keptContext // keep callback context alive until session is freed
+                if let sess = rawSession?.pointer {
+                    libssh2_session_set_timeout(sess, 0)
+                    libssh2_session_set_blocking(sess, 0)
+                }
+                if let sftp = rawSFTP?.pointer {
+                    libssh2_sftp_shutdown(sftp)
+                }
                 if let ch = rawChannel?.pointer {
                     if let sess = rawSession?.pointer, !flag.isCancelled {
                         let deadline = Date().addingTimeInterval(0.2)
@@ -681,6 +774,10 @@ public actor SSHSession {
             libssh2_channel_free(ch.pointer)
             self.channel = nil
         }
+        if let sftp = self.cachedSFTP {
+            libssh2_sftp_shutdown(sftp.pointer)
+            self.cachedSFTP = nil
+        }
         if let sess = self.session {
             libssh2_session_free(sess.pointer)
             self.session = nil
@@ -709,150 +806,172 @@ public actor SSHSession {
         maxBytes: Int = 4 * 1024 * 1024,
         timeoutSeconds: TimeInterval = 30
     ) async throws -> String {
-        try await withSessionLock {
-            guard let rawSession = self.session, self.socketFD >= 0 else {
-                throw SSHError.notConnected
-            }
-            try checkCancelled()
-
-            let fd = self.socketFD
-            let flag = self.cancelFlag
-            let cappedMaxBytes = max(0, maxBytes)
-            let timeout = max(0.05, timeoutSeconds)
-            flag.setSocketFD(fd)
-
-            return try await runBlockingIO {
-                let sess = rawSession.pointer
-                libssh2_session_set_blocking(sess, 0)
-                let deadline = Date().addingTimeInterval(timeout)
-
-                func waitForIO() throws {
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    let remainingMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
-                    if remainingMs <= 0 {
-                        throw SSHError.readFailed(Int32(LIBSSH2_ERROR_TIMEOUT))
-                    }
-                    let rc = SSHSession.pollSocket(fd: fd, session: sess, timeoutMs: min(remainingMs, 100))
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    if rc < 0 {
-                        throw SSHError.readFailed(Int32(LIBSSH2_ERROR_SOCKET_RECV))
-                    }
+        let taskCancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withSessionLock {
+                guard let rawSession = self.session, self.socketFD >= 0 else {
+                    throw SSHError.notConnected
+                }
+                try checkCancelled()
+                if taskCancelled.withLock({ $0 }) || Task.isCancelled {
+                    throw CancellationError()
                 }
 
-                // 1. Open exec channel (non-blocking with poll until deadline).
-                var openedChannel: OpaquePointer?
-                while true {
-                    if let ch = libssh2_channel_open_ex(
-                        sess,
-                        "session",
-                        UInt32("session".utf8.count),
-                        2 * 1024 * 1024,
-                        32_768,
-                        nil,
-                        0
-                    ) {
-                        openedChannel = ch
-                        break
-                    }
-                    if libssh2_session_last_errno(sess) == LIBSSH2_ERROR_EAGAIN {
-                        try waitForIO()
-                        continue
-                    }
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    throw SSHError.channelOpenFailed
-                }
+                let fd = self.socketFD
+                let flag = self.cancelFlag
+                let cappedMaxBytes = max(0, maxBytes)
+                let timeout = max(0.05, timeoutSeconds)
+                flag.setSocketFD(fd)
 
-                guard let execChannel = openedChannel else {
-                    throw SSHError.channelOpenFailed
-                }
-                defer {
-                    if !flag.isCancelled {
-                        let closeDeadline = Date().addingTimeInterval(0.2)
-                        while libssh2_channel_send_eof(execChannel) == LIBSSH2_ERROR_EAGAIN {
-                            let rem = Int32(max(0, closeDeadline.timeIntervalSinceNow * 1000))
-                            if rem <= 0 || flag.isCancelled { break }
-                            _ = SSHSession.pollSocket(fd: fd, session: sess, timeoutMs: min(rem, 50))
-                        }
-                        while libssh2_channel_close(execChannel) == LIBSSH2_ERROR_EAGAIN {
-                            let rem = Int32(max(0, closeDeadline.timeIntervalSinceNow * 1000))
-                            if rem <= 0 || flag.isCancelled { break }
-                            _ = SSHSession.pollSocket(fd: fd, session: sess, timeoutMs: min(rem, 50))
-                        }
-                    }
-                    libssh2_channel_free(execChannel)
-                }
+                return try await runBlockingIO {
+                    let sess = rawSession.pointer
+                    libssh2_session_set_blocking(sess, 0)
+                    let deadline = Date().addingTimeInterval(timeout)
 
-                // 2. Ignore stderr extended data so stderr output can never fill
-                // the SSH window and deadlock stdout reads.
-                while true {
-                    let extRC = libssh2_channel_handle_extended_data2(
-                        execChannel,
-                        LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE
-                    )
-                    if extRC == 0 { break }
-                    if extRC == LIBSSH2_ERROR_EAGAIN {
-                        try waitForIO()
-                        continue
+                    func isAborted() -> Bool {
+                        flag.isCancelled || taskCancelled.withLock { $0 }
                     }
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    throw SSHError.channelOpenFailed
-                }
 
-                // 3. Start the remote exec command.
-                while true {
-                    let rc = libssh2_channel_process_startup(
-                        execChannel,
-                        "exec",
-                        UInt32("exec".utf8.count),
-                        command,
-                        UInt32(command.utf8.count)
-                    )
-                    if rc == 0 { break }
-                    if rc == LIBSSH2_ERROR_EAGAIN {
-                        try waitForIO()
-                        continue
-                    }
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    throw SSHError.shellFailed(rc)
-                }
-
-                // 4. Read stdout up to `maxBytes` within the total deadline.
-                var resultData = Data()
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    if flag.isCancelled { throw SSHError.cancelled }
-                    let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
-                        libssh2_channel_read_ex(
-                            execChannel,
-                            0,
-                            rawBuffer.bindMemory(to: Int8.self).baseAddress,
-                            rawBuffer.count
-                        )
-                    }
-                    if bytesRead > 0 {
-                        let remainingCapacity = cappedMaxBytes - resultData.count
-                        if remainingCapacity > 0 {
-                            let toAppend = min(bytesRead, remainingCapacity)
-                            resultData.append(buffer, count: toAppend)
-                        }
-                        if resultData.count >= cappedMaxBytes {
-                            break
-                        }
-                    } else if bytesRead == 0 {
-                        if libssh2_channel_eof(execChannel) != 0 {
-                            break
-                        }
-                        try waitForIO()
-                    } else if bytesRead == Int(LIBSSH2_ERROR_EAGAIN) {
-                        try waitForIO()
-                    } else {
+                    func checkAborted() throws {
                         if flag.isCancelled { throw SSHError.cancelled }
-                        throw SSHError.readFailed(Int32(bytesRead))
+                        if taskCancelled.withLock({ $0 }) { throw CancellationError() }
                     }
-                }
 
-                return String(decoding: resultData, as: UTF8.self)
+                    func waitForIO(forcedEvents: Int16? = nil) throws {
+                        try checkAborted()
+                        let remainingMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
+                        if remainingMs <= 0 {
+                            throw SSHError.readFailed(Int32(LIBSSH2_ERROR_TIMEOUT))
+                        }
+                        let rc = SSHSession.pollSocket(
+                            fd: fd,
+                            session: sess,
+                            timeoutMs: min(remainingMs, 100),
+                            forcedEvents: forcedEvents
+                        )
+                        try checkAborted()
+                        if rc < 0 {
+                            throw SSHError.readFailed(Int32(LIBSSH2_ERROR_SOCKET_RECV))
+                        }
+                    }
+
+                    // 1. Open exec channel (non-blocking with poll until deadline).
+                    var openedChannel: OpaquePointer?
+                    while true {
+                        if let ch = libssh2_channel_open_ex(
+                            sess,
+                            "session",
+                            UInt32("session".utf8.count),
+                            2 * 1024 * 1024,
+                            32_768,
+                            nil,
+                            0
+                        ) {
+                            openedChannel = ch
+                            break
+                        }
+                        if libssh2_session_last_errno(sess) == LIBSSH2_ERROR_EAGAIN {
+                            try waitForIO()
+                            continue
+                        }
+                        try checkAborted()
+                        throw SSHError.channelOpenFailed
+                    }
+
+                    guard let execChannel = openedChannel else {
+                        throw SSHError.channelOpenFailed
+                    }
+                    defer {
+                        if !isAborted() {
+                            let closeDeadline = Date().addingTimeInterval(0.2)
+                            while libssh2_channel_send_eof(execChannel) == LIBSSH2_ERROR_EAGAIN {
+                                let rem = Int32(max(0, closeDeadline.timeIntervalSinceNow * 1000))
+                                if rem <= 0 || isAborted() { break }
+                                _ = SSHSession.pollSocket(fd: fd, session: sess, timeoutMs: min(rem, 50))
+                            }
+                            while libssh2_channel_close(execChannel) == LIBSSH2_ERROR_EAGAIN {
+                                let rem = Int32(max(0, closeDeadline.timeIntervalSinceNow * 1000))
+                                if rem <= 0 || isAborted() { break }
+                                _ = SSHSession.pollSocket(fd: fd, session: sess, timeoutMs: min(rem, 50))
+                            }
+                        }
+                        libssh2_channel_free(execChannel)
+                    }
+
+                    // 2. Ignore stderr extended data so stderr output can never fill
+                    // the SSH window and deadlock stdout reads.
+                    while true {
+                        let extRC = libssh2_channel_handle_extended_data2(
+                            execChannel,
+                            LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE
+                        )
+                        if extRC == 0 { break }
+                        if extRC == LIBSSH2_ERROR_EAGAIN {
+                            try waitForIO()
+                            continue
+                        }
+                        try checkAborted()
+                        throw SSHError.channelOpenFailed
+                    }
+
+                    // 3. Start the remote exec command.
+                    while true {
+                        let rc = libssh2_channel_process_startup(
+                            execChannel,
+                            "exec",
+                            UInt32("exec".utf8.count),
+                            command,
+                            UInt32(command.utf8.count)
+                        )
+                        if rc == 0 { break }
+                        if rc == LIBSSH2_ERROR_EAGAIN {
+                            try waitForIO()
+                            continue
+                        }
+                        try checkAborted()
+                        throw SSHError.shellFailed(rc)
+                    }
+
+                    // 4. Read stdout up to `maxBytes` within the total deadline.
+                    var resultData = Data()
+                    var buffer = [UInt8](repeating: 0, count: 8192)
+                    while true {
+                        try checkAborted()
+                        let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
+                            libssh2_channel_read_ex(
+                                execChannel,
+                                0,
+                                rawBuffer.bindMemory(to: Int8.self).baseAddress,
+                                rawBuffer.count
+                            )
+                        }
+                        if bytesRead > 0 {
+                            let remainingCapacity = cappedMaxBytes - resultData.count
+                            if remainingCapacity > 0 {
+                                let toAppend = min(bytesRead, remainingCapacity)
+                                resultData.append(buffer, count: toAppend)
+                            }
+                            if resultData.count >= cappedMaxBytes {
+                                break
+                            }
+                        } else if bytesRead == 0 {
+                            if libssh2_channel_eof(execChannel) != 0 {
+                                break
+                            }
+                            try waitForIO(forcedEvents: Int16(POLLIN))
+                        } else if bytesRead == Int(LIBSSH2_ERROR_EAGAIN) {
+                            try waitForIO()
+                        } else {
+                            try checkAborted()
+                            throw SSHError.readFailed(Int32(bytesRead))
+                        }
+                    }
+
+                    return String(decoding: resultData, as: UTF8.self)
+                }
             }
+        } onCancel: {
+            taskCancelled.withLock { $0 = true }
         }
     }
 
@@ -923,6 +1042,8 @@ public actor SSHSession {
         let openedChannel: SendableOpaquePointer? = try await runBlockingIO {
             let sess = rawSession.pointer
             libssh2_session_set_blocking(sess, 1)
+            libssh2_session_set_timeout(sess, 30_000)
+            defer { libssh2_session_set_timeout(sess, 0) }
 
             var authenticated = false
             var lastAuthError: Int32 = -18 // LIBSSH2_ERROR_AUTHENTICATION_FAILED
@@ -1071,7 +1192,7 @@ public actor SSHSession {
 
     private enum ReadStepResult: Sendable {
         case data(Data)
-        case idle
+        case idle(fd: Int32)
         case stop
     }
 
@@ -1106,13 +1227,25 @@ public actor SSHSession {
         return stream
     }
 
+    private func waitSocketReadable(fd: Int32, timeoutMs: Int32) async {
+        guard fd >= 0 else {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+            return
+        }
+        let flag = cancelFlag
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            pollQueue.async {
+                if !flag.isCancelled {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    _ = Darwin.poll(&pfd, 1, timeoutMs)
+                }
+                continuation.resume()
+            }
+        }
+    }
+
     private func readLoop(continuation: AsyncStream<Data>.Continuation, expectedGeneration: UInt64) async {
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-        // Adaptive backoff: idle period grows when nothing arrives,
-        // shrinks immediately when data appears. Avoids a hot 10ms spin
-        // while keeping latency low under load.
-        var idleNanos: UInt64 = 2_000_000   // 2ms
-        let maxIdle: UInt64 = 50_000_000    // 50ms
 
         while !Task.isCancelled && self.sessionGeneration == expectedGeneration {
             let step: ReadStepResult = await withSessionLock {
@@ -1137,10 +1270,10 @@ public actor SSHSession {
                     if libssh2_channel_eof(channel.pointer) != 0 {
                         return .stop
                     }
-                    return .idle
+                    return .idle(fd: self.socketFD)
                 }
                 if rc == Int(LIBSSH2_ERROR_EAGAIN) {
-                    return .idle
+                    return .idle(fd: self.socketFD)
                 }
                 return .stop
             }
@@ -1148,15 +1281,8 @@ public actor SSHSession {
             switch step {
             case .data(let data):
                 continuation.yield(data)
-                idleNanos = 2_000_000
-            case .idle:
-                do {
-                    try await Task.sleep(nanoseconds: idleNanos)
-                } catch {
-                    continuation.finish()
-                    return
-                }
-                idleNanos = min(idleNanos * 2, maxIdle)
+            case .idle(let fd):
+                await waitSocketReadable(fd: fd, timeoutMs: 50)
             case .stop:
                 continuation.finish()
                 return
@@ -1165,29 +1291,60 @@ public actor SSHSession {
         continuation.finish()
     }
 
+    private nonisolated static func configureModernAlgorithms(session: OpaquePointer) {
+        _ = libssh2_session_method_pref(
+            session,
+            Int32(LIBSSH2_METHOD_KEX),
+            "curve25519-sha256,curve25519-sha256@libssh2.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256"
+        )
+        _ = libssh2_session_method_pref(
+            session,
+            Int32(LIBSSH2_METHOD_HOSTKEY),
+            "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
+        )
+        let modernCiphers = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+        _ = libssh2_session_method_pref(session, Int32(LIBSSH2_METHOD_CRYPT_CS), modernCiphers)
+        _ = libssh2_session_method_pref(session, Int32(LIBSSH2_METHOD_CRYPT_SC), modernCiphers)
+        let modernMACs = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512"
+        _ = libssh2_session_method_pref(session, Int32(LIBSSH2_METHOD_MAC_CS), modernMACs)
+        _ = libssh2_session_method_pref(session, Int32(LIBSSH2_METHOD_MAC_SC), modernMACs)
+    }
+
     private nonisolated static func clearSocketTimeouts(fd: Int32) {
         var zero = timeval(tv_sec: 0, tv_usec: 0)
         Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
         Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
     }
 
-    private nonisolated static func pollSocket(fd: Int32, session: OpaquePointer, timeoutMs: Int32) -> Int32 {
+    private nonisolated static func pollSocket(
+        fd: Int32,
+        session: OpaquePointer,
+        timeoutMs: Int32,
+        forcedEvents: Int16? = nil
+    ) -> Int32 {
         guard fd >= 0 else { return -1 }
-        let dirs = libssh2_session_block_directions(session)
         var events: Int16 = 0
-        if (dirs & LIBSSH2_SESSION_BLOCK_INBOUND) != 0 {
-            events |= Int16(POLLIN)
-        }
-        if (dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0 {
-            events |= Int16(POLLOUT)
-        }
-        if events == 0 {
-            events = Int16(POLLIN)
+        if let forcedEvents {
+            events = forcedEvents
+        } else {
+            let dirs = libssh2_session_block_directions(session)
+            if (dirs & LIBSSH2_SESSION_BLOCK_INBOUND) != 0 {
+                events |= Int16(POLLIN)
+            }
+            if (dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0 {
+                events |= Int16(POLLOUT)
+            }
+            if events == 0 {
+                events = Int16(POLLIN)
+            }
         }
         var pfd = pollfd(fd: fd, events: events, revents: 0)
         while true {
             let rc = Darwin.poll(&pfd, 1, timeoutMs)
             if rc < 0 && errno == EINTR { continue }
+            if rc > 0 && (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 {
+                return -1
+            }
             return rc
         }
     }
@@ -1195,6 +1352,7 @@ public actor SSHSession {
     private nonisolated static func openSocket(host: String, port: Int, cancelFlag: SSHCancelFlag) throws -> Int32 {
         if cancelFlag.isCancelled { throw SSHError.cancelled }
 
+        let normalizedHost = KnownHostsStore.normalizeHost(host)
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
             ai_family: AF_UNSPEC,
@@ -1208,15 +1366,17 @@ public actor SSHSession {
 
         var result: UnsafeMutablePointer<addrinfo>?
         let portString = String(port)
-        let status = getaddrinfo(host, portString, &hints, &result)
+        let status = getaddrinfo(normalizedHost, portString, &hints, &result)
         guard status == 0, let result else {
             throw SSHError.resolutionFailed(String(cString: gai_strerror(status)))
         }
         defer { freeaddrinfo(result) }
 
+        let totalDeadline = Date().addingTimeInterval(30)
         var current: UnsafeMutablePointer<addrinfo>? = result
         while let addrInfo = current?.pointee {
             if cancelFlag.isCancelled { throw SSHError.cancelled }
+            if totalDeadline.timeIntervalSinceNow <= 0 { break }
 
             let fd = Darwin.socket(addrInfo.ai_family, addrInfo.ai_socktype, addrInfo.ai_protocol)
             if fd >= 0 {
@@ -1243,7 +1403,8 @@ public actor SSHSession {
                 if connectResult == 0 {
                     connected = true
                 } else if errno == EINPROGRESS {
-                    let deadline = Date().addingTimeInterval(15)
+                    let perAddrDeadline = Date().addingTimeInterval(15)
+                    let deadline = min(perAddrDeadline, totalDeadline)
                     while true {
                         if cancelFlag.isCancelled {
                             cancelFlag.clearSocketFD()

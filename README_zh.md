@@ -38,11 +38,10 @@ dependencies: [
 
 ```swift
 public actor SSHSession {
-    public enum State: Equatable {
+    public enum State: Equatable, Sendable {
         case disconnected
         case connecting
         case connected
-        case failed(String)
     }
 
     public private(set) var state: State
@@ -50,10 +49,11 @@ public actor SSHSession {
     public init()
 
     /// 开始连接远端服务器并进行 SSH 握手，返回终端数据的 AsyncStream
-    public func connect(host: String, port: Int, username: String, auth: SSHAuth, cols: Int = 80, rows: Int = 24) async throws -> AsyncStream<Data>
+    public func connect(host: String, port: Int, username: String, auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
 
     /// 接受未知的主机密钥并完成连接
-    public func acceptHostKeyAndConnect(auth: SSHAuth, cols: Int = 80, rows: Int = 24) async throws -> AsyncStream<Data>
+    public func acceptHostKeyAndConnect(auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
+    public func acceptHostKeyAndConnect(replace: Bool, auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
 
     /// 向 SSH 会话发送 data（例如输入命令）
     public func send(_ data: Data) async throws
@@ -61,11 +61,14 @@ public actor SSHSession {
     /// 改变虚拟终端 (PTY) 大小
     public func resize(cols: Int, rows: Int) async
 
+    /// 取消当前阻塞中的网络或通道操作
+    public nonisolated func cancelActiveOperation()
+
     /// 断开连接并关闭所有 C 资源句柄
     public func disconnect() async
 
     /// 单次执行命令并返回标准输出内容
-    public func executeCommand(_ command: String) async throws -> String
+    public func executeCommand(_ command: String, maxBytes: Int = 4 * 1024 * 1024, timeoutSeconds: TimeInterval = 30) async throws -> String
 }
 ```
 
@@ -76,7 +79,10 @@ public actor SSHSession {
 public actor SFTPService {
     /// 构造方法，传入一个已建立连接的 SSHSession 实例
     public init(session: SSHSession)
-    
+
+    /// 解析远端规范路径（如 "."）
+    public func realPath(_ path: String = ".") async throws -> String
+
     /// 遍历远端指定目录的文件列表，返回 SFTPItem 数组
     public func list(path: String) async throws -> [SFTPItem]
     
@@ -84,7 +90,7 @@ public actor SFTPService {
     public func download(remotePath: String, localURL: URL) async throws
     
     /// 上传本地文件到远端指定路径
-    public func upload(localURL: URL, remotePath: String) async throws
+    public func upload(localURL: URL, remotePath: String, overwrite: Bool = true) async throws
 }
 ```
 
@@ -107,10 +113,16 @@ public enum SSHAuth: Sendable {
 }
 
 public struct SFTPItem: Identifiable, Hashable, Sendable {
-    public let id: UUID
+    public var id: String { path }
     public let name: String
     public let path: String
     public let isDirectory: Bool
     public let size: UInt64?
+}
+
+public struct KeychainStore {
+    public static func loadPassword(account: String) -> String?
+    @discardableResult public static func savePassword(_ password: String, account: String) -> Bool
+    public static func deletePassword(account: String)
 }
 ```

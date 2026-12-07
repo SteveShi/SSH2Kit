@@ -10,7 +10,7 @@ It encapsulates the underlying C static libraries (`libssh2` and `AWS-LC`/`opens
 
 ## Core Features
 
-1. **Remote Binary Resolution**: Underlying C frameworks (`libssh2`, `libssl`, `libcrypto`, and `libtls`) are resolved on-demand via SPM's remote `.binaryTarget` from GitHub Release zip assets, keeping the repository extremely lightweight.
+1. **Remote Binary Resolution**: Underlying C frameworks (`libssh2`, `libssl`, and `libcrypto` via AWS-LC) are resolved on-demand via SPM's remote `.binaryTarget` from GitHub Release zip assets, keeping the repository extremely lightweight.
 2. **Swift 6 Concurrency Safe**: Conforms strictly to Swift 6 Concurrency specifications using the `actor` model and `Sendable` validation, ensuring thread-safe data operations during async socket/SFTP operations.
 3. **Decoupled Architecture**: Fully hides socket handling, C pointer allocations, and memory freeing under neat, strong-typed Swift wrappers.
 4. **Known Hosts Storage**: Integrated fingerprint storage and host verification API to secure SSH handshakes.
@@ -38,11 +38,10 @@ Manages establishing TCP sockets, performing SSH handshakes, executing password/
 
 ```swift
 public actor SSHSession {
-    public enum State: Equatable {
+    public enum State: Equatable, Sendable {
         case disconnected
         case connecting
         case connected
-        case failed(String)
     }
 
     public private(set) var state: State
@@ -50,10 +49,11 @@ public actor SSHSession {
     public init()
 
     /// Connects to the host and performs SSH handshakes, returning an AsyncStream of terminal output data
-    public func connect(host: String, port: Int, username: String, auth: SSHAuth, cols: Int = 80, rows: Int = 24) async throws -> AsyncStream<Data>
+    public func connect(host: String, port: Int, username: String, auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
 
     /// Accepts an untrusted host key and connects
-    public func acceptHostKeyAndConnect(auth: SSHAuth, cols: Int = 80, rows: Int = 24) async throws -> AsyncStream<Data>
+    public func acceptHostKeyAndConnect(auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
+    public func acceptHostKeyAndConnect(replace: Bool, auth: SSHAuth, cols: Int = 80, rows: Int = 24, openShell: Bool = true, allowAgentFallback: Bool = false) async throws -> AsyncStream<Data>
 
     /// Sends input data to the SSH session
     public func send(_ data: Data) async throws
@@ -61,11 +61,14 @@ public actor SSHSession {
     /// Request a virtual terminal (PTY) resize
     public func resize(cols: Int, rows: Int) async
 
+    /// Requests cancellation of any in-flight blocking operation
+    public nonisolated func cancelActiveOperation()
+
     /// Closes socket channel and frees C pointer handles
     public func disconnect() async
 
     /// Executes a single command on the remote host and returns stdout
-    public func executeCommand(_ command: String) async throws -> String
+    public func executeCommand(_ command: String, maxBytes: Int = 4 * 1024 * 1024, timeoutSeconds: TimeInterval = 30) async throws -> String
 }
 ```
 
@@ -76,7 +79,10 @@ Operates on an authenticated `SSHSession` to open SFTP sub-systems for transferr
 public actor SFTPService {
     /// Initializer taking an established SSHSession instance
     public init(session: SSHSession)
-    
+
+    /// Resolves a remote path (e.g. ".") to its canonical path
+    public func realPath(_ path: String = ".") async throws -> String
+
     /// List file attributes inside a directory
     public func list(path: String) async throws -> [SFTPItem]
     
@@ -84,7 +90,7 @@ public actor SFTPService {
     public func download(remotePath: String, localURL: URL) async throws
     
     /// Upload file from local URL to remote path
-    public func upload(localURL: URL, remotePath: String) async throws
+    public func upload(localURL: URL, remotePath: String, overwrite: Bool = true) async throws
 }
 ```
 
@@ -107,10 +113,16 @@ public enum SSHAuth: Sendable {
 }
 
 public struct SFTPItem: Identifiable, Hashable, Sendable {
-    public let id: UUID
+    public var id: String { path }
     public let name: String
     public let path: String
     public let isDirectory: Bool
     public let size: UInt64?
+}
+
+public struct KeychainStore {
+    public static func loadPassword(account: String) -> String?
+    @discardableResult public static func savePassword(_ password: String, account: String) -> Bool
+    public static func deletePassword(account: String)
 }
 ```

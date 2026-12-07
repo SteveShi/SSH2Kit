@@ -41,7 +41,11 @@ public struct KeychainStore {
         if status == errSecItemNotFound {
             var newItem = query
             newItem.merge(updateAttributes) { _, new in new }
-            return SecItemAdd(newItem as CFDictionary, nil) == errSecSuccess
+            let addStatus = SecItemAdd(newItem as CFDictionary, nil)
+            if addStatus == errSecDuplicateItem {
+                return SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary) == errSecSuccess
+            }
+            return addStatus == errSecSuccess
         }
         return status == errSecSuccess
     }

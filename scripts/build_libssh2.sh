@@ -32,15 +32,20 @@ if [[ -n "$COMMIT_SHA" ]]; then
     echo "ERROR: checkout returned $ACTUAL_SHA, expected $COMMIT_SHA" >&2
     exit 1
   fi
+elif [[ -n "$TAG" ]]; then
+  git -C "$SRC" checkout "$TAG"
 fi
 
 cmake -S "$SRC" -B "$BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DCMAKE_INSTALL_PREFIX="$INSTALL" \
   -DCRYPTO_BACKEND=OpenSSL \
   -DOPENSSL_ROOT_DIR="$INSTALL" \
   -DBUILD_SHARED_LIBS=OFF \
-  -DBUILD_STATIC_LIBS=ON
+  -DBUILD_STATIC_LIBS=ON \
+  -DBUILD_TESTING=OFF \
+  -DBUILD_EXAMPLES=OFF
 
 cmake --build "$BUILD" --config Release -j"$(sysctl -n hw.ncpu)"
 cmake --install "$BUILD"
