@@ -23,8 +23,8 @@ let package = Package(
         ),
         .binaryTarget(
   name: "libssh2kit",
-  url: "https://github.com/SteveShi/SSH2Kit/releases/download/v1.3.32/libssh2kit.xcframework.zip",
-  checksum: "3e5eea92987cb827e2ccabcdf0e7b33e7e1eec81ed4fd15042d74eb52a967f32"
+  url: "https://github.com/SteveShi/SSH2Kit/releases/download/v1.3.34/libssh2kit.xcframework.zip",
+  checksum: "76c36251a724169e2b0dce99d73b7fc77c758a5074efb28bbf00f90ffdb4f2dd"
         ),
         .testTarget(
   name: "SSH2KitTests",
