@@ -1,5 +1,7 @@
 # SSH2Kit 中文文档
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 [English](README.md)
 
 `SSH2Kit` 是一个高内聚的 **SSH2 与 SFTP 服务** 的 Swift Package 封装包。

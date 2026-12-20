@@ -1,5 +1,7 @@
 # SSH2Kit
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 [中文版](README_zh.md)
 
 `SSH2Kit` is a highly cohesive Swift Package wrapper for the **SSH2 protocol and SFTP services**.
