@@ -12,10 +12,22 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'macOS runner label'
+        type: choice
+        default: 'xcode-27'
+        options:
+          - xcode-27
+          - macos-26
+          - macos-15
       force:
         description: 'Force compilation and release of current version'
         required: false
         default: 'false'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -104,7 +116,7 @@ jobs:
     if: needs.check-upstream.outputs.updates_available == 'true'
     permissions:
       contents: write
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     steps:
       - name: Checkout Swift Package
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
