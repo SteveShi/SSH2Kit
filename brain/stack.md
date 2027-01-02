@@ -2,14 +2,15 @@
 slug: stack
 title: Tech stack
 role: tech-stack choices
-updated: "2026-08-21T06:38:38"
+updated: "2027-01-03T05:09:48"
 ---
 
 # Tech stack
 
-| Domain | Technology | Rationale |
+| Domain | Technology | Details |
 | :--- | :--- | :--- |
-| **Language** | Swift 6.0, C | Modern concurrency wrapped around battle-tested C library |
-| **Cryptography** | AWS-LC | High-speed, modern cipher suite optimized for ARM64 |
-| **Protocol** | libssh2 1.11.x | Standardized SSH2 & SFTP protocol implementation |
-| **Packaging** | SPM (`Package.swift`) | Modular dependency management |
+| **Language & Concurrency** | Swift 6.0, C | Actor isolation, `withSessionLock`, per-session `ioQueue`, `Sendable` types |
+| **Cryptography** | AWS-LC `v5.19.0` | BoringSSL-derived crypto (`libssl.a`, `libcrypto.a`) with `openssl/` header isolation |
+| **Protocol** | `libssh2-1.11.1` (`Clibssh2` + `libssh2kit.xcframework`) | SSH2 sessions, channels, agent auth, and SFTP subsystem |
+| **Platform & Packaging** | macOS 15+, SPM (`Package.swift`), `MITNC-1.1` | Remote `.binaryTarget` zip via GitHub Releases |
+| **CI & Release** | GitHub Actions (`xcode-27` default runner) | SHA-pinned upstream checkout, preinstalled `cmake`, `swift build` + `swift test` |
